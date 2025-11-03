@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>SOC Dashboard — Alerts & K-hop Subgraph</title>
+
+  <!-- Cytoscape for graph rendering -->
+  <script src="https://unpkg.com/cytoscape@3.25.0/dist/cytoscape.min.js"></script>
+  <script src="https://unpkg.com/cytoscape-cola@2.3.0/cytoscape-cola.js"></script>
+  <script src="https://unpkg.com/dayjs@1.11.9/dayjs.min.js"></script>
+
+  <style>
+    :root{
+      --bg:#071029; --panel:rgba(255,255,255,0.02); --muted:#94a3b8; --radius:12px; --pad:14px; --gap:14px;
+      font-family: Inter, system-ui, -apple-system, 'Segoe UI', Roboto, Arial;
+      color: #e6eef8;
+    }
+    html,body{height:100%; margin:0; background: radial-gradient(ellipse at top left, #071029 0%, #071a2a 100%);}
+    .app{display:grid; grid-template-columns: 320px 1fr 420px; gap:var(--gap); height:100vh; padding:18px; box-sizing:border-box;}
+    .panel{background:var(--panel); border-radius:var(--radius); padding:var(--pad); box-shadow: 0 6px 18px rgba(0,0,0,0.5);} 
+
+    /* Filters */
+    .filters h3{margin:0 0 8px 0; font-size:13px; color:var(--muted);} 
+    .filter-row{display:flex; gap:8px; margin-bottom:10px; align-items:center}
+    select,input,button,textarea{background:transparent; border:1px solid rgba(255,255,255,0.04); color:inherit; padding:8px 10px; border-radius:8px}
+    .chip{padding:6px 10px; border-radius:10px; cursor:pointer}
+
+    /* Center - queue */
+    .queue{display:flex; flex-direction:column; height:100%;}
+    .queue-header{display:flex; align-items:center; gap:12px; margin-bottom:10px}
+    .alerts-list{overflow:auto; border-radius:10px; padding:8px; gap:8px; display:flex; flex-direction:column}
+    .alert-card{display:flex; gap:12px; align-items:center; padding:10px; border-radius:10px; background:linear-gradient(180deg, rgba(255,255,255,0.01), rgba(255,255,255,0.005)); cursor:pointer;}
+    .sev{width:8px; height:40px; border-radius:6px; flex-shrink:0}
+    .meta{font-size:12px; color:var(--muted)}
+
+    /* Right - graph & panels */
+    #cy{width:100%; height:48vh; border-radius:10px; background: linear-gradient(180deg, rgba(255,255,255,0.01), transparent)}
+    .panel-section{margin-top:12px}
+    .actions button{margin-right:8px}
+
+    /* responsive */
+    @media (max-width:1100px){ .app{grid-template-columns: 1fr; grid-auto-rows: auto; overflow:auto} #cy{height:40vh} }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <!-- Left: Filters -->
+    <div class="panel filters" id="filtersPanel">
+      <h3>Filters</h3>
+      <div class="filter-row">
+        <label class="small">Class</label>
+        <select id="filterClass"><option value="">Loading...</option></select>
+      </div>
+      <div class="filter-row">
+        <label class="small">Status</label>
+        <select id="filterStatus"><option value="">Loading...</option></select>
+      </div>
+      <div class="filter-row">
+        <label class="small">Score ≥</label>
+        <input id="filterScore" type="number" min="0" max="100" placeholder="0" />
+      </div>
+      <div class="filter-row">
+        <label class="small">Time Range</label>
+        <select id="filterTimeRange"><option value="24h">Last 24h</option><option value="7d">Last 7d</option><option value="30d">Last 30d</option></select>
+      </div>
+      <div style="margin-top:10px">
+        <button id="applyFilters">Apply</button>
+        <button id="clearFilters">Clear</button>
+      </div>
+
+      <div style="margin-top:18px">
+        <h3>Quick actions</h3>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+          <button id="refreshBtn">Refresh Alerts</button>
+          <button id="exportBtn">Export Visible</button>
+        </div>
+      </div>
+
+      <div style="margin-top:18px">
+        <h3>Keyboard</h3>
+        <div class="meta">j / k — next / prev alert<br>a — ack; c — close; t — tag; / — focus search</div>
+      </div>
+    </div>
+
+    <!-- Center: Alerts -->
+    <div class="panel queue">
+      <div class="queue-header">
+        <input id="searchBox" class="search" placeholder="Search alerts, entities, MITRE..." />
+        <div class="meta" id="stats">Loading…</div>
+      </div>
+      <div class="alerts-list" id="alertsList" tabindex="0">
+        <!-- Alerts rendered here dynamically (no static data) -->
+      </div>
+    </div>
+
+    <!-- Right: Graph + Details -->
+    <div class="panel">
+      <div id="cy"></div>
+
+      <div class="panel-section" id="reasonsPanel">
+        <h3>Reasons</h3>
+        <div id="reasonsContent" class="meta">Select an alert to load reasons and explanation JSON (fetched from S3/external URL).</div>
+      </div>
+
+      <div class="panel-section" id="evidencePanel">
+        <h3>Raw Evidence</h3>
+        <pre id="evidenceContent" style="max-height:160px;overflow:auto;background:transparent;border-radius:8px;padding:8px"></pre>
+      </div>
+
+      <div class="panel-section actions">
+        <button id="ackBtn">Ack</button>
+        <button id="closeBtn">Close</button>
+        <button id="tagBtn">Tag</button>
+        <button id="commentBtn">Comment</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+// ========== CONFIG (no static alert data) ==========
+// Set these endpoints in your deployment. They MUST be provided by your backend.
+const CONFIG = {
+  ALERTS_API: '/api/alerts',         // GET with query params: ?class=&status=&score_min=&q=&from=&to=&limit=
+  GRAPH_API: '/api/graph',           // GET ?node=<id>&k=<int>
+  EXPLANATION_CACHE: '/api/explain?url=', // proxy to securely fetch S3 explanation JSON
+  EXPORT_API: '/api/export',
+  PAGE_SIZE: 50,
+};
+
+// state
+const state = {
+  alerts: [],
+  selectedIndex: -1,
+  currentFilters: {},
+  cy: null,
+  lastGraphRequest: null,
+};
+
+// util
+function el(id){return document.getElementById(id)}
+function fmtDate(ts){return ts? dayjs(ts).format('YYYY-MM-DD HH:mm:ss') : '-';}
+
+// fetch list of alerts dynamically
+async function fetchAlerts({page=1,limit=CONFIG.PAGE_SIZE, filters={}, q=''}={}){
+  const params = new URLSearchParams();
+  params.set('limit', limit);
+  params.set('page', page);
+  if (filters.class) params.set('class', filters.class);
+  if (filters.status) params.set('status', filters.status);
+  if (filters.score_min) params.set('score_min', filters.score_min);
+  if (filters.time_range) params.set('time_range', filters.time_range);
+  if (q) params.set('q', q);
+
+  const url = CONFIG.ALERTS_API + '?' + params.toString();
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('Failed to fetch alerts: '+res.status);
+  const data = await res.json();
+  // expected shape: {alerts:[...], meta:{total, classes:[...], statuses:[...]}}
+  return data;
+}
+
+// render filters options based on meta returned from API
+function populateFilterOptions(meta){
+  const classSel = el('filterClass'); classSel.innerHTML = '';
+  const statusSel = el('filterStatus'); statusSel.innerHTML = '';
+  if (meta && meta.classes){
+    const opt = document.createElement('option'); opt.value=''; opt.text='— any —'; classSel.appendChild(opt);
+    for (const c of meta.classes){ const o=document.createElement('option'); o.value=c; o.text=c; classSel.appendChild(o);} }
+  if (meta && meta.statuses){
+    const opt = document.createElement('option'); opt.value=''; opt.text='— any —'; statusSel.appendChild(opt);
+    for (const s of meta.statuses){ const o=document.createElement('option'); o.value=s; o.text=s; statusSel.appendChild(o);} }
+}
+
+// create an alert DOM node (no static values)
+function renderAlertCard(alert, idx){
+  const card = document.createElement('div'); card.className='alert-card'; card.tabIndex=0;
+  card.dataset.idx = idx;
+
+  const sev = document.createElement('div'); sev.className='sev'; sev.style.background = severityColor(alert.severity);
+  const body = document.createElement('div'); body.style.flex='1';
+  const title = document.createElement('div'); title.textContent = alert.title || ('Alert '+alert.id);
+  const meta = document.createElement('div'); meta.className='meta';
+  meta.innerHTML = `${alert.source || '-'} • ${fmtDate(alert.first_seen)} • score: ${alert.score ?? '-'} • ${alert.entities? (alert.entities.length + ' entities') : ''}`;
+
+  const tags = document.createElement('div'); tags.className='meta'; tags.style.marginTop='6px';
+  if (alert.mitre && alert.mitre.length) tags.textContent = 'MITRE: ' + alert.mitre.join(', ');
+
+  body.appendChild(title); body.appendChild(meta); body.appendChild(tags);
+  card.appendChild(sev); card.appendChild(body);
+
+  card.addEventListener('click', ()=> selectAlert(idx));
+  card.addEventListener('keydown', (e)=>{ if (e.key==='Enter') selectAlert(idx); });
+  return card;
+}
+
+function severityColor(s){
+  // generate colors dynamically instead of static classes
+  if (s==null) return 'rgba(255,255,255,0.06)';
+  const v = Math.max(0, Math.min(1, s/5));
+  // interpolate from green -> yellow -> red
+  const r = Math.round(255 * Math.min(1, v*2));
+  const g = Math.round(255 * Math.min(1, (1 - Math.abs(v-0.5)*2)));
+  return `rgb(${r},${g},60)`;
+}
+
+// render alerts list
+function renderAlerts(list){
+  const container = el('alertsList'); container.innerHTML='';
+  list.forEach((a,i)=> container.appendChild(renderAlertCard(a,i)));
+  el('stats').textContent = `Showing ${list.length} alerts`;
+}
+
+// select alert and load details + graph
+async function selectAlert(index){
+  state.selectedIndex = index;
+  const alert = state.alerts[index];
+  // highlight in UI
+  [...el('alertsList').children].forEach(c=> c.style.outline='');
+  const card = el('alertsList').children[index]; if(card) card.style.outline='2px solid rgba(255,255,255,0.04)';
+
+  // load explanation JSON from provided URL (no static values) via proxy
+  if (alert.explanation_url){
+    el('reasonsContent').textContent = 'Loading explanation...';
+    try{
+      const res = await fetch(CONFIG.EXPLANATION_CACHE + encodeURIComponent(alert.explanation_url));
+      if (!res.ok) throw new Error('explain fetch failed');
+      const json = await res.json();
+      el('reasonsContent').textContent = JSON.stringify(json, null, 2);
+    }catch(err){ el('reasonsContent').textContent = 'Failed to load explanation: '+err.message; }
+  } else { el('reasonsContent').textContent = 'No explanation URL provided.' }
+
+  // raw evidence
+  el('evidenceContent').textContent = alert.evidence? JSON.stringify(alert.evidence,null,2) : 'No evidence attached.';
+
+  // fetch and render k-hop subgraph from backend (no client-side static graph)
+  await loadGraphForAlert(alert);
+}
+
+// request k-hop graph from server
+let currentGraphReqToken = null;
+async function loadGraphForAlert(alert, k=2){
+  if (!alert || !alert.entities || alert.entities.length===0){ el('cy').innerHTML = ''; return; }
+  const primary = alert.entities[0];
+  const params = new URLSearchParams(); params.set('node', primary); params.set('k', k);
+  const url = CONFIG.GRAPH_API + '?' + params.toString();
+  currentGraphReqToken = Symbol(); const thisToken = currentGraphReqToken;
+  el('reasonsContent').textContent = 'Loading graph...';
+  const t0 = performance.now();
+  try{
+    const res = await fetch(url);
+    if (!res.ok) throw new Error('graph fetch failed');
+    const data = await res.json(); // expect {nodes:[{id,label}], edges:[{source,target,reason}]}
+    if (thisToken !== currentGraphReqToken) return; // outdated
+    const dt = performance.now() - t0;
+    renderGraph(data.nodes, data.edges);
+    el('reasonsContent').textContent = `Graph loaded in ${Math.round(dt)} ms — ${data.nodes.length} nodes`;
+  }catch(err){ el('reasonsContent').textContent = 'Failed to load graph: '+err.message; }
+}
+
+// render graph via cytoscape
+function renderGraph(nodes, edges){
+  if (!state.cy){
+    state.cy = cytoscape({ container: el('cy'), elements: [], wheelSensitivity: 0.2, style: [
+      { selector: 'node', style: { 'label': 'data(label)', 'text-valign':'center', 'color':'#fff', 'font-size':'10px', 'background-color':'data(color)', 'width':'data(size)','height':'data(size)'}},
+      { selector: 'edge', style: { 'width':2, 'line-color':'#888', 'target-arrow-shape':'triangle', 'curve-style':'bezier' } }
+    ] });
+  } else { state.cy.elements().remove(); }
+
+  // map input to cytoscape elements, assign dynamic visual attributes
+  const elNodes = nodes.map(n=>({ data:{ id:n.id, label:n.label||n.id, color: nodeColor(n), size: Math.max(20, 6 + (n.score||0)) } }));
+  const elEdges = edges.map(e=>({ data:{ id: e.source+'-'+e.target, source:e.source, target:e.target, reason: e.reason } }));
+  state.cy.add([...elNodes, ...elEdges]);
+  // layout
+  state.cy.layout({ name: 'cola', nodeSpacing: 20, edgeLengthVal: 80, animate: true }).run();
+
+  // interaction
+  state.cy.on('tap', 'node', evt=>{
+    const n = evt.target.data();
+    el('reasonsContent').textContent = 'Node details:\n' + JSON.stringify(n, null, 2);
+  });
+}
+
+function nodeColor(n){
+  // derive color based on type or score
+  if (n.type === 'ip') return '#7dd3fc';
+  if (n.type === 'user') return '#c7b3ff';
+  if (n.score) return severityColor(Math.round(n.score/20));
+  return '#94a3b8';
+}
+
+// actions (ack/close/tag/comment) — send to API, no local static persistence
+async function performAction(action, payload){
+  const alert = state.alerts[state.selectedIndex]; if(!alert) return alertUser('No alert selected');
+  const url = `/api/alerts/${encodeURIComponent(alert.id)}/action`;
+  const body = { action, payload };
+  try{
+    const res = await fetch(url, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+    if (!res.ok) throw new Error(await res.text());
+    alertUser('Action completed: '+action);
+    // refresh selected alert
+    await refresh();
+  }catch(err){ alertUser('Action failed: '+err.message); }
+}
+
+function alertUser(msg){ console.log(msg); /* hook to toaster if desired */ }
+
+// keyboard shortcuts
+window.addEventListener('keydown', (e)=>{
+  if (e.key === 'j') { if (state.selectedIndex < state.alerts.length-1) selectAlert(state.selectedIndex+1); }
+  if (e.key === 'k') { if (state.selectedIndex > 0) selectAlert(state.selectedIndex-1); }
+  if (e.key === 'a') performAction('ack', {});
+  if (e.key === 'c') performAction('close', {});
+  if (e.key === 't') { const tag = prompt('Add tag:'); if(tag) performAction('tag',{tag}); }
+  if (e.key === '/') { e.preventDefault(); el('searchBox').focus(); }
+});
+
+// wire up UI
+el('applyFilters').addEventListener('click', async ()=>{ applyFilters(); });
+el('clearFilters').addEventListener('click', ()=>{ el('filterClass').value=''; el('filterStatus').value=''; el('filterScore').value=''; el('filterTimeRange').value='24h'; applyFilters(); });
+el('refreshBtn').addEventListener('click', ()=> refresh());
+el('ackBtn').addEventListener('click', ()=> performAction('ack', {}));
+el('closeBtn').addEventListener('click', ()=> performAction('close', {}));
+el('tagBtn').addEventListener('click', ()=>{ const t=prompt('Tag:'); if(t) performAction('tag',{tag:t}); });
+el('commentBtn').addEventListener('click', ()=>{ const c=prompt('Comment:'); if(c) performAction('comment',{text:c}); });
+
+async function applyFilters(){
+  state.currentFilters = {
+    class: el('filterClass').value || undefined,
+    status: el('filterStatus').value || undefined,
+    score_min: el('filterScore').value || undefined,
+    time_range: el('filterTimeRange').value || undefined,
+  };
+  await refresh();
+}
+
+async function refresh(){
+  try{
+    const q = el('searchBox').value;
+    const data = await fetchAlerts({filters: state.currentFilters, q});
+    // API must return alerts array and meta
+    state.alerts = data.alerts || [];
+    populateFilterOptions(data.meta || {});
+    renderAlerts(state.alerts);
+    // auto-select first if none
+    if (state.alerts.length && state.selectedIndex < 0) selectAlert(0);
+  }catch(err){ el('stats').textContent = 'Error: '+err.message; }
+}
+
+// initial load
+(async ()=>{ await refresh(); })();
+
+</script>
+</body>
+</html>

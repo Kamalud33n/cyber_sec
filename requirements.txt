@@ -1,0 +1,50 @@
+# Core web + API
+fastapi
+uvicorn[standard]
+python-dotenv
+
+# Data processing
+pandas
+numpy
+pyarrow
+tldextract
+schedule
+
+# Storage clients
+minio
+boto3
+
+# Database
+psycopg2-binary
+
+# ML / AI stack
+scikit-learn
+tensorflow
+torch
+torch-geometric
+torch-scatter
+torch-sparse
+torch-cluster
+torch-spline-conv
+joblib
+
+# Logging + Utils
+PyYAML
+redis
+celery
+
+# Optional but useful
+requests
+aiofiles
+jinja2
+
+# Security / parsing
+urllib3
+
+# Graph / visualization (for UI)
+networkx
+
+# Type hints / dev
+mypy
+types-PyYAML
+types-requests
