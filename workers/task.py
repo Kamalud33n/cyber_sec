@@ -107,3 +107,30 @@ def discover_and_enqueue_new_partitions():
             enqueued += 1
 
     return {"enqueued": enqueued}
+
+
+@celery_app.task(bind=True)
+def monitor_feature_drift(self):
+    """Scheduled task to monitor feature drift"""
+    try:
+        from monitors.drift_monitor import FeatureDriftMonitor
+        
+        DB_CONFIG = {
+            "host": os.getenv("PG_HOST"),
+            "port": int(os.getenv("PG_PORT")),
+            "database": os.getenv("PG_DB"),
+            "user": os.getenv("PG_USER"),
+            "password": os.getenv("PG_PASS")
+        }
+        
+        monitor = FeatureDriftMonitor(DB_CONFIG)
+        results = monitor.run_drift_detection()
+        
+        drift_count = sum(1 for r in results if r.drift_detected)
+        print(f"Drift monitoring completed: {drift_count} drifts detected")
+        
+        return {"drift_detected": drift_count, "total_checked": len(results)}
+        
+    except Exception as e:
+        print(f"Drift monitoring task failed: {e}")
+        raise self.retry(exc=e)

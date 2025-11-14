@@ -3,48 +3,32 @@ fastapi
 uvicorn[standard]
 python-dotenv
 
-# Data processing
-pandas
-numpy
-pyarrow
-tldextract
-schedule
+# Data handling
+pandas==2.2.3
+numpy==1.26.0
+pyarrow==16.0.0
+schedule==1.2.0
 
-# Storage clients
-minio
-boto3
+# Machine Learning
+scikit-learn==1.4.0
+torch==2.2.0
+torch-geometric==2.5.1
+tensorflow==2.15.0
+joblib==1.3.2
 
 # Database
-psycopg2-binary
+psycopg2-binary==2.9.9
 
-# ML / AI stack
-scikit-learn
-tensorflow
-torch
-torch-geometric
-torch-scatter
-torch-sparse
-torch-cluster
-torch-spline-conv
-joblib
+# Cloud storage
+minio==7.2.7
+boto3==1.34.0
 
-# Logging + Utils
-PyYAML
-redis
-celery
+# Environment management
+python-dotenv==1.0.1
+tldextract==5.1.2
 
-# Optional but useful
-requests
-aiofiles
-jinja2
-
-# Security / parsing
-urllib3
-
-# Graph / visualization (for UI)
-networkx
-
-# Type hints / dev
-mypy
-types-PyYAML
-types-requests
+# Optional utils
+requests==2.31.0
+jsonschema==4.19.0
+urllib3==2.0.4
+kafka-python

@@ -1,6 +1,6 @@
 minio-start -->
     # 1) ps aux | grep minio
-    # 2)    
+    # 2) minio server ~/minio_data --console-address ":9001"
     # 3) admin name :: minioadmin || password :: minioadmin
 
 zeek - start -->

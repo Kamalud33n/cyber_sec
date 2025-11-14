@@ -1,4 +1,3 @@
-#model/fusion/fusion
 import os
 import io
 import json
@@ -10,13 +9,12 @@ import pandas as pd
 from datetime import datetime
 from dotenv import load_dotenv
 from uuid import uuid4
+from psycopg2.extras import Json
 from sklearn.linear_model import LogisticRegression
 from sklearn.calibration import CalibratedClassifierCV
 from sklearn.metrics import precision_recall_curve
 
-# ---------------------------
 # Load environment variables
-# ---------------------------
 load_dotenv()
 
 MINIO_HOST = os.getenv("MINIO_HOST")
@@ -24,12 +22,11 @@ MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY")
 MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY")
 S3_BUCKET = os.getenv("S3_BUCKET", "netsec")
 
-DB_HOST = os.getenv("DB_HOST", "localhost")
-DB_NAME = os.getenv("DB_NAME", "netsec")
-DB_USER = os.getenv("DB_USER", "postgres")
-DB_PASSWORD = os.getenv("DB_PASSWORD", "postgres")
-DB_PORT = os.getenv("DB_PORT", "5432")
-
+DB_HOST = os.getenv("PG_HOST")
+DB_NAME = os.getenv("PG_DB")
+DB_USER = os.getenv("PG_USER")
+DB_PASSWORD = os.getenv("PG_PASS")
+DB_PORT = int(os.getenv("PG_PORT"))
 print(f"[INFO] Connecting to MinIO at http://{MINIO_HOST}")
 s3 = boto3.client(
     "s3",
@@ -40,9 +37,7 @@ s3 = boto3.client(
 )
 print("[OK] MinIO connection successful")
 
-# ---------------------------
 # PostgreSQL Setup
-# ---------------------------
 def get_pg_conn():
     return psycopg2.connect(
         host=DB_HOST,
@@ -83,9 +78,43 @@ def init_alerts_table():
     print("[OK] Alerts table initialized.")
 
 
-# ---------------------------
+# PostgreSQL models table
+def ensure_models_table():
+    query = """
+    CREATE TABLE IF NOT EXISTS models (
+        id BIGSERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        version TEXT NOT NULL,
+        type TEXT NOT NULL,
+        artifact_uri TEXT NOT NULL,
+        config JSONB NOT NULL,
+        metrics JSONB,
+        status TEXT NOT NULL DEFAULT 'staging',
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        UNIQUE(name, version)
+    );
+    """
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(query)
+        conn.commit()
+
+def insert_model_record(name, version, type_, artifact_uri, config, metrics=None, status="staging"):
+    query = """
+    INSERT INTO models (name, version, type, artifact_uri, config, metrics, status)
+    VALUES (%s,%s,%s,%s,%s,%s,%s)
+    ON CONFLICT (name, version) DO NOTHING;
+    """
+    with get_pg_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(query, (
+                name, version, type_, artifact_uri, Json(config),
+                Json(metrics) if metrics else None, status
+            ))
+        conn.commit()
+
+
 # Fusion + Calibration
-# ---------------------------
 class FusionCalibrator:
     def __init__(self, method="logistic", calibration="sigmoid",
                  s3_bucket="netsec", s3_prefix="fusion/"):
@@ -149,8 +178,9 @@ class FusionCalibrator:
 
     def save_artifacts(self, threshold, metadata, model_name="fusion_v2"):
         ts = datetime.utcnow().strftime("%Y%m%d%H%M%S")
-        s3_key_model = f"{self.s3_prefix}{model_name}_{ts}.pkl"
-        s3_key_meta = f"{self.s3_prefix}{model_name}_{ts}.json"
+        date_folder = datetime.utcnow().strftime("%d-%m-%Y-%a").lower()
+        s3_key_model = f"{self.s3_prefix}{date_folder}/{model_name}_{ts}.pkl"
+        s3_key_meta = f"{self.s3_prefix}{date_folder}/{model_name}_{ts}.json"
 
         model_blob = pickle.dumps(self.model)
         s3.put_object(Bucket=self.s3_bucket, Key=s3_key_model, Body=model_blob)
@@ -160,30 +190,63 @@ class FusionCalibrator:
         print(f"[OK] Saved model → s3://{self.s3_bucket}/{s3_key_model}")
         print(f"[OK] Metadata → s3://{self.s3_bucket}/{s3_key_meta}")
 
+        # Insert into PostgreSQL models table
+        ensure_models_table()
+        insert_model_record(
+            name=model_name,
+            version=ts,
+            type_="fusion",
+            artifact_uri=f"s3://{self.s3_bucket}/{s3_key_model}",
+            config={"fusion_method": self.method, "calibration": self.calibration},
+            metrics=metadata.get("metrics", {}),
+            status="staging"
+        )
 
-# ---------------------------
+        return s3_key_model, s3_key_meta
+
+
 # Runner
-# ---------------------------
-def run_fusion_calibration():
+def run_fusion():
     init_alerts_table()
 
-    gnn_obj = s3.get_object(Bucket=S3_BUCKET, Key="models/gnn/host_scores.parquet")
+    # Load GNN scores
+    gnn_obj = s3.get_object(Bucket=S3_BUCKET, Key="models/gnn/04-11-2025-tue/host_scores.parquet")
     gnn_df = pd.read_parquet(io.BytesIO(gnn_obj['Body'].read()))
+    print(f"[INFO] Loaded GNN scores → s3://{S3_BUCKET}/models/gnn/04-11-2025-tue/host_scores.parquet")
+    print("GNN columns:", gnn_df.columns.tolist())
 
-    seq_obj = s3.get_object(Bucket=S3_BUCKET, Key="models/seq/flow_calibration.parquet")
+    # Load SEQ scores
+    seq_obj = s3.get_object(Bucket=S3_BUCKET, Key="models/seq/04-11-2025-tue/flow_sequences.parquet")
     seq_df = pd.read_parquet(io.BytesIO(seq_obj['Body'].read()))
+    print(f"[INFO] Loaded SEQ scores → s3://{S3_BUCKET}/models/seq/04-11-2025-tue/flow_sequences.parquet")
+    print("SEQ columns:", seq_df.columns.tolist())
 
-    df = pd.merge(gnn_df, seq_df, on=["host_id", "label"], suffixes=("_gnn", "_seq"))
+    # ---------------------------
+    # Fix SEQ columns for merge
+    # ---------------------------
+    if 'host' in seq_df.columns:
+        seq_df = seq_df.rename(columns={'host': 'host_id'})
+    if 'label' not in seq_df.columns:
+        seq_df['label'] = 0
+    if 'sequence' in seq_df.columns:
+        seq_df['calibrated_seq_prob'] = seq_df['sequence'].apply(lambda x: float(x) if isinstance(x, (int, float)) else 0.5)
 
+    required_cols = ['host_id', 'label', 'calibrated_seq_prob']
+    missing_cols = [c for c in required_cols if c not in seq_df.columns]
+    if missing_cols:
+        raise KeyError(f"Missing columns for merge: {missing_cols}")
+
+    # Merge GNN + SEQ
+    df = pd.merge(gnn_df, seq_df, on=['host_id', 'label'], suffixes=('_gnn', '_seq'))
+
+    # Prepare scores
     df["gnn_score"] = df[["calibrated_sage_prob", "calibrated_gat_prob"]].max(axis=1)
     df["seq_score"] = df["calibrated_seq_prob"]
     labels = df["label"].values
 
-    if len(np.unique(labels)) < 2:
+    method = "logistic" if len(np.unique(labels)) > 1 else "weighted"
+    if method == "weighted":
         print("[WARN] Only one class in labels, using weighted fusion instead of logistic fusion.")
-        method = "weighted"
-    else:
-        method = "logistic"
 
     fuser = FusionCalibrator(method=method, calibration="sigmoid",
                              s3_bucket=S3_BUCKET, s3_prefix="fusion/")
@@ -202,12 +265,15 @@ def run_fusion_calibration():
     df["fused_score"] = fused_scores
     df["fused_alert"] = (fused_scores > thr).astype(int)
 
+    # Save fused scores to MinIO
     buf = io.BytesIO()
     df.to_parquet(buf, index=False)
-    fusion_key = f"fusion/fused_scores_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}.parquet"
+    date_folder = datetime.utcnow().strftime("%d-%m-%Y-%a").lower()
+    fusion_key = f"fusion/{date_folder}/fused_scores_{datetime.utcnow().strftime('%Y%m%d%H%M%S')}.parquet"
     s3.put_object(Bucket=S3_BUCKET, Key=fusion_key, Body=buf.getvalue())
     print(f"[OK] Fused scores → s3://{S3_BUCKET}/{fusion_key}")
 
+    # Save model and metadata (also inserts into models table)
     metadata = {
         "trained_on": datetime.utcnow().isoformat(),
         "fusion_method": fuser.method,
@@ -215,11 +281,9 @@ def run_fusion_calibration():
         "threshold": thr,
         "metrics": {"precision": prec}
     }
-    fuser.save_artifacts(thr, metadata, model_name="fusion_v2")
+    model_path, meta_path = fuser.save_artifacts(thr, metadata, model_name="fusion_v2")
 
-    # --------------------------------
     # Insert alerts into PostgreSQL
-    # --------------------------------
     conn = get_pg_conn()
     cur = conn.cursor()
     model_name = "fusion_v2"
@@ -263,4 +327,4 @@ def run_fusion_calibration():
 
 
 if __name__ == "__main__":
-    run_fusion_calibration()
+    run_fusion()
